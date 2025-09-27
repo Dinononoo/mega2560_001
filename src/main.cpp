@@ -14,6 +14,10 @@
 #define FLOW_SENSOR_2 23  // Digital pin 23
 #define FLOW_SENSOR_3 24  // Digital pin 24
 
+// === MUTUAL RESET SYSTEM ===
+#define ESP32_RESET_PIN 5   // Digital 5 → ESP32 GPIO5
+#define ESP32_STATUS_PIN 4  // Digital 4 ← ESP32 GPIO4 (ถ้าต้องการ)
+
 // === Relay Control System ===
 // กำหนดขาที่จะควบคุม relay (8 ขา) - ตามลำดับ K1-K8
 // K1=26, K2=28, K3=30, K4=27, K5=33, K6=31, K7=29, K8=32
@@ -80,6 +84,12 @@ bool communicationOK = false;
 int sendAttempts = 0;
 const int MAX_SEND_ATTEMPTS = 3;
 
+// === MUTUAL RESET VARIABLES ===
+unsigned long lastEsp32Heartbeat = 0;
+unsigned long lastHeartbeatSent = 0;
+const unsigned long HEARTBEAT_INTERVAL = 10000;  // 10 วินาที
+const unsigned long HEARTBEAT_TIMEOUT = 15000;   // 15 วินาที timeout
+
 // ตัวแปรสำหรับเก็บสถานะปัจจุบันและสถานะก่อนหน้า
 int currentState1 = 0, lastState1 = 0;
 int currentState2 = 0, lastState2 = 0;
@@ -112,24 +122,24 @@ const float EC_SLOPE = 15.968;      // ความชัน (m)
 const float EC_INTERCEPT = -53.913; // จุดตัดแกน y (b)
 // x = ค่า raw จากเซ็นเซอร์, y = ค่า EC ที่แคลิเบรตแล้ว (uS/cm)
 
-// === ULTRA-PRECISE TIMING VARIABLES ===
-// ตัวแปรสำหรับปั๊ม EC
-unsigned long ecPumpStartTime = 0;
-unsigned long ecPumpDuration = 0;
-bool ecPumpRunning = false;
+// === ULTRA-PRECISE TIMING VARIABLES (OPTIMIZED) ===
+// รวมตัวแปร EC/PH ใน struct เพื่อประหยัด RAM
+struct PumpControl {
+  unsigned long startTime;
+  unsigned long duration;
+  bool running;
+  uint8_t relayIndex; // ใช้ uint8_t แทน int
+} ecPump = {0, 0, false, 6}, phPump = {0, 0, false, 5}; // K7=6, K6=5
 
-// ตัวแปรสำหรับปั๊ม PH
-unsigned long phPumpStartTime = 0;
-unsigned long phPumpDuration = 0;
-bool phPumpRunning = false;
-
-// ตัวแปรสำหรับ Internal Fan cycle
-unsigned long fanCycleStartTime = 0;
-bool fanCycleState = false; // false = OFF period, true = ON period
-unsigned long fanDelayOn = 0;
-unsigned long fanDelayOff = 0;
-int fanRelayIndex = 0;
-bool fanCycleActive = false;
+// ตัวแปรสำหรับ Internal Fan cycle (ลดขนาด)
+struct FanControl {
+  unsigned long startTime;
+  bool state; // false = OFF period, true = ON period
+  unsigned long delayOn;
+  unsigned long delayOff;
+  uint8_t relayIndex;
+  bool active;
+} fan = {0, false, 0, 0, 4, false}; // K5=4
 
 // ฟังก์ชันควบคุมการส่ง/รับข้อมูลผ่าน MAX485
 void preTransmission() {
@@ -156,6 +166,11 @@ void testESP32Communication();
 void testACPowerSensor();
 void checkPumpTiming();
 
+// === MUTUAL RESET FUNCTIONS ===
+void sendHeartbeat();
+void checkEsp32Heartbeat();
+void resetEsp32();
+
 // === Calibration Functions ===
 float calibrateEC(float rawValue);
 
@@ -167,7 +182,7 @@ void printRelayStatus();
 void setup() {
   // เริ่มต้น Serial Monitor
   Serial.begin(115200);
-  Serial.println("เริ่มต้นการทำงานเซ็นเซอร์...");
+  // Serial.println("เริ่มต้นการทำงานเซ็นเซอร์...");
   
   // เริ่มต้น Serial2 สำหรับสื่อสารกับ ESP32
   Serial2.begin(115200);
@@ -217,6 +232,11 @@ void setup() {
   digitalWrite(FLOW_SENSOR_2, HIGH);
   digitalWrite(FLOW_SENSOR_3, HIGH);
   
+  // === MUTUAL RESET PIN SETUP ===
+  pinMode(ESP32_RESET_PIN, OUTPUT);
+  pinMode(ESP32_STATUS_PIN, INPUT_PULLUP);
+  digitalWrite(ESP32_RESET_PIN, HIGH); // เริ่มต้นเป็น HIGH
+  
   // อ่านสถานะเริ่มต้น
   lastState1 = digitalRead(FLOW_SENSOR_1);
   lastState2 = digitalRead(FLOW_SENSOR_2);
@@ -232,6 +252,11 @@ void setup() {
   // เริ่มต้นระบบ Relay Control
   initRelays();
   Serial.println("Relay System: Ready (K1-K8 on pins 26,28,30,27,33,31,29,32)");
+  
+  // เริ่มต้นระบบ Mutual Reset
+  Serial.println("--- เริ่มต้นระบบ Mutual Reset ---");
+  lastEsp32Heartbeat = millis();
+  lastHeartbeatSent = millis();
   
   // ทดสอบการสื่อสารกับ ESP32
   testESP32Communication(); // เปิดการทดสอบ ESP32
@@ -282,146 +307,95 @@ void loop() {
   // รับคำสั่งจาก ESP32 (ถ้ามี)
   receiveCommandFromESP32();
   
+  // === MUTUAL RESET SYSTEM ===
+  sendHeartbeat();
+  checkEsp32Heartbeat();
+  
   // === ULTRA-PRECISE TIMING SYSTEM ===
   // ตรวจสอบการจับเวลาปั๊ม EC และ PH แบบแม่นยำสูงสุด
   checkPumpTiming();
 }
 
-// === ULTRA-PRECISE TIMING FUNCTION ===
+// === ULTRA-PRECISE TIMING FUNCTION (OPTIMIZED) ===
 void checkPumpTiming() {
   unsigned long currentTime = millis();
   
-  // ตรวจสอบ Internal Fan cycle (ใช้ global variables)
-  
-  if (fanCycleActive) {
-    unsigned long elapsedTime;
+  // ตรวจสอบ Internal Fan cycle (ใช้ struct)
+  if (fan.active) {
+    unsigned long elapsedTime = (currentTime >= fan.startTime) ? 
+      (currentTime - fan.startTime) : 
+      (0xFFFFFFFF - fan.startTime) + currentTime + 1;
     
-    // ป้องกัน overflow
-    if (currentTime >= fanCycleStartTime) {
-      elapsedTime = currentTime - fanCycleStartTime;
-    } else {
-      elapsedTime = (0xFFFFFFFF - fanCycleStartTime) + currentTime + 1;
-    }
-    
-    unsigned long cycleInterval = fanCycleState ? fanDelayOn : fanDelayOff;
+    unsigned long cycleInterval = fan.state ? fan.delayOn : fan.delayOff;
     
     if (elapsedTime >= cycleInterval) {
-      fanCycleState = !fanCycleState; // สลับสถานะ
-      fanCycleStartTime = currentTime;
+      fan.state = !fan.state; // สลับสถานะ
+      fan.startTime = currentTime;
       
       // ควบคุม relay
-      relayStates[fanRelayIndex] = fanCycleState;
-      if (relayActiveHigh[fanRelayIndex]) {
-        digitalWrite(relayPins[fanRelayIndex], fanCycleState ? HIGH : LOW);
-      } else {
-        digitalWrite(relayPins[fanRelayIndex], fanCycleState ? LOW : HIGH);
-      }
+      relayStates[fan.relayIndex] = fan.state;
+      digitalWrite(relayPins[fan.relayIndex], 
+        relayActiveHigh[fan.relayIndex] ? 
+        (fan.state ? HIGH : LOW) : 
+        (fan.state ? LOW : HIGH));
       
-      // คำนวณความแม่นยำ
-      float accuracy = 100.0 - (abs((long)(elapsedTime - cycleInterval)) * 100.0 / cycleInterval);
-      String stateStr = fanCycleState ? "ON" : "OFF";
-      String periodStr = fanCycleState ? "OFF" : "ON";
-      
-      Serial.println("🌀 MEGA Internal Fan: " + stateStr + " period started after " + String(elapsedTime) + " ms");
-      Serial.println("   Previous " + periodStr + " period: " + String(cycleInterval/1000) + "s (Target: " + String(cycleInterval/1000) + "s)");
-      Serial.println("⚡ Timing Accuracy: " + String(accuracy, 2) + "% (Error: ±" + String(abs((long)(elapsedTime - cycleInterval))) + "ms)");
-      
-      // ส่งสถานะกลับไป ESP32
-      Serial2.println("FAN_CYCLE_STATE:" + String(fanCycleState ? "ON" : "OFF") + "," + String(elapsedTime) + "," + String(accuracy, 2));
+      // ส่งสถานะกลับไป ESP32 (ลดการใช้ String)
+      Serial2.print("FAN_CYCLE_STATE:");
+      Serial2.print(fan.state ? "ON" : "OFF");
+      Serial2.print(",");
+      Serial2.print(elapsedTime);
+      Serial2.print(",");
+      Serial2.println(100.0 - (abs((long)(elapsedTime - cycleInterval)) * 100.0 / cycleInterval), 2);
     }
   }
   
-  // 🔥 ULTRA-PRECISE EC PUMP TIMING - ตรวจสอบทุก loop
-  if (ecPumpRunning && ecPumpDuration > 0 && ecPumpStartTime > 0) {
-    unsigned long elapsedTime;
+  // 🔥 ULTRA-PRECISE EC PUMP TIMING (OPTIMIZED)
+  if (ecPump.running && ecPump.duration > 0 && ecPump.startTime > 0) {
+    unsigned long elapsedTime = (currentTime >= ecPump.startTime) ? 
+      (currentTime - ecPump.startTime) : 
+      (0xFFFFFFFF - ecPump.startTime) + currentTime + 1;
     
-    // ป้องกัน overflow
-    if (currentTime >= ecPumpStartTime) {
-      elapsedTime = currentTime - ecPumpStartTime;
-    } else {
-      elapsedTime = (0xFFFFFFFF - ecPumpStartTime) + currentTime + 1;
-    }
-    
-    // DEBUG: แสดงสถานะปัจจุบันทุก 2 วินาที
-    static unsigned long lastDebugTime = 0;
-    if (currentTime - lastDebugTime >= 2000) { // ทุก 2 วินาที
-      lastDebugTime = currentTime;
-      Serial.println("🔍 EC Pump ULTRA-PRECISE DEBUG:");
-      Serial.println("   - Running: " + String(ecPumpRunning));
-      Serial.println("   - Duration: " + String(ecPumpDuration) + " ms");
-      Serial.println("   - Start Time: " + String(ecPumpStartTime) + " ms");
-      Serial.println("   - Current Time: " + String(currentTime) + " ms");
-      Serial.println("   - Elapsed: " + String(elapsedTime) + " ms");
-      Serial.println("   - Remaining: " + String(ecPumpDuration - elapsedTime) + " ms");
-      Serial.println("   - Progress: " + String((elapsedTime * 100.0 / ecPumpDuration), 1) + "%");
-    }
-    
-    // 🔥 ULTRA-PRECISE: ตรวจสอบเวลาทุก loop (ไม่ใช่ทุก 1 วินาที)
-    if (elapsedTime >= ecPumpDuration) {
-      // ปิดปั๊ม EC ทันที (K7 = position 6)
-      relayStates[6] = false; // K7 OFF
-      if (relayActiveHigh[6]) {
-        digitalWrite(relayPins[6], LOW);
-      } else {
-        digitalWrite(relayPins[6], HIGH);
-      }
+    if (elapsedTime >= ecPump.duration) {
+      // ปิดปั๊ม EC ทันที
+      relayStates[ecPump.relayIndex] = false;
+      digitalWrite(relayPins[ecPump.relayIndex], 
+        relayActiveHigh[ecPump.relayIndex] ? LOW : HIGH);
       
-      ecPumpRunning = false;
+      ecPump.running = false;
       
-      // คำนวณความแม่นยำแบบ Ultra-Precise
-      float accuracy = 100.0 - (abs((long)(elapsedTime - ecPumpDuration)) * 100.0 / ecPumpDuration);
-      long timingError = abs((long)(elapsedTime - ecPumpDuration));
-      
-      Serial.println("🧪 MEGA EC Pump: ULTRA-PRECISE STOP!");
-      Serial.println("   - Target Duration: " + String(ecPumpDuration) + " ms");
-      Serial.println("   - Actual Duration: " + String(elapsedTime) + " ms");
-      Serial.println("   - Timing Error: ±" + String(timingError) + " ms");
-      Serial.println("   - Timing Accuracy: " + String(accuracy, 2) + "%");
-      
-      if (timingError <= 1) {
-        Serial.println("🎯 PERFECT TIMING: Error ≤ 1ms (Ultra-Precise!)");
-      } else if (timingError <= 5) {
-        Serial.println("✅ EXCELLENT TIMING: Error ≤ 5ms (Very Good!)");
-      } else if (timingError <= 10) {
-        Serial.println("👍 GOOD TIMING: Error ≤ 10ms (Acceptable)");
-      } else {
-        Serial.println("⚠️ TIMING WARNING: Error > 10ms (Needs improvement)");
-      }
-      
-      // ส่งสถานะกลับไป ESP32 พร้อมข้อมูลแม่นยำ
-      Serial2.println("EC_PUMP_STOPPED:" + String(elapsedTime) + "," + String(ecPumpDuration) + "," + String(accuracy, 2) + "," + String(timingError));
+      // ส่งสถานะกลับไป ESP32 (ลดการใช้ String)
+      Serial2.print("EC_PUMP_STOPPED:");
+      Serial2.print(elapsedTime);
+      Serial2.print(",");
+      Serial2.print(ecPump.duration);
+      Serial2.print(",");
+      Serial2.print(100.0 - (abs((long)(elapsedTime - ecPump.duration)) * 100.0 / ecPump.duration), 2);
+      Serial2.print(",");
+      Serial2.println(abs((long)(elapsedTime - ecPump.duration)));
     }
   }
   
-  // ตรวจสอบปั๊ม PH
-  if (phPumpRunning && phPumpDuration > 0 && phPumpStartTime > 0) {
-    unsigned long elapsedTime;
+  // ตรวจสอบปั๊ม PH (OPTIMIZED)
+  if (phPump.running && phPump.duration > 0 && phPump.startTime > 0) {
+    unsigned long elapsedTime = (currentTime >= phPump.startTime) ? 
+      (currentTime - phPump.startTime) : 
+      (0xFFFFFFFF - phPump.startTime) + currentTime + 1;
     
-    // ป้องกัน overflow
-    if (currentTime >= phPumpStartTime) {
-      elapsedTime = currentTime - phPumpStartTime;
-    } else {
-      elapsedTime = (0xFFFFFFFF - phPumpStartTime) + currentTime + 1;
-    }
-    
-    if (elapsedTime >= phPumpDuration) {
-      // ปิดปั๊ม PH ทันที (K6 = position 5)
-      relayStates[5] = false; // K6 OFF
-      if (relayActiveHigh[5]) {
-        digitalWrite(relayPins[5], LOW);
-      } else {
-        digitalWrite(relayPins[5], HIGH);
-      }
+    if (elapsedTime >= phPump.duration) {
+      // ปิดปั๊ม PH ทันที
+      relayStates[phPump.relayIndex] = false;
+      digitalWrite(relayPins[phPump.relayIndex], 
+        relayActiveHigh[phPump.relayIndex] ? LOW : HIGH);
       
-      phPumpRunning = false;
+      phPump.running = false;
       
-      // คำนวณความแม่นยำ
-      float accuracy = 100.0 - (abs((long)(elapsedTime - phPumpDuration)) * 100.0 / phPumpDuration);
-      Serial.println("🧪 MEGA PH Pump: ULTRA-PRECISE STOP after " + String(elapsedTime) + " ms (Target: " + String(phPumpDuration) + " ms)");
-      Serial.println("⚡ Timing Accuracy: " + String(accuracy, 2) + "% (Error: ±" + String(abs((long)(elapsedTime - phPumpDuration))) + "ms)");
-      
-      // ส่งสถานะกลับไป ESP32
-      Serial2.println("PH_PUMP_STOPPED:" + String(elapsedTime) + "," + String(phPumpDuration) + "," + String(accuracy, 2));
+      // ส่งสถานะกลับไป ESP32 (ลดการใช้ String)
+      Serial2.print("PH_PUMP_STOPPED:");
+      Serial2.print(elapsedTime);
+      Serial2.print(",");
+      Serial2.print(phPump.duration);
+      Serial2.print(",");
+      Serial2.println(100.0 - (abs((long)(elapsedTime - phPump.duration)) * 100.0 / phPump.duration), 2);
     }
   }
 }
@@ -472,12 +446,11 @@ void checkFlowSensors() {
     pulseCount3 = 0;
     oldTime = millis();
     
-    // แสดงข้อมูลเซนเซอร์วัดอัตราการไหลแบบสั้น (เฉพาะเมื่อมีการไหล)
+    // แสดงข้อมูล Flow เฉพาะเมื่อมีการไหล (กระชับ)
     if (flowRate1 > 0 || flowRate2 > 0 || flowRate3 > 0) {
-      Serial.print("Flow: ");
-      Serial.print(flowRate1, 1); Serial.print(",");
-      Serial.print(flowRate2, 1); Serial.print(",");
-      Serial.print(flowRate3, 1); Serial.println(" L/min");
+      // Serial.print("Flow:"); Serial.print(flowRate1, 1); Serial.print(",");
+      // Serial.print(flowRate2, 1); Serial.print(","); Serial.print(flowRate3, 1);
+      Serial.println("L/min");
     }
   }
 }
@@ -489,13 +462,13 @@ void testACPowerSensor() {
   
   if (isnan(voltage)) {
     acSensorConnected = false;
-    Serial.println("❌ ไม่สามารถเชื่อมต่อกับ AC Power Sensor ได้");
+    // Serial.println("❌ ไม่สามารถเชื่อมต่อกับ AC Power Sensor ได้");
   } else if (voltage >= 999999) {
     acSensorConnected = true;
-    Serial.println("⚠️ พบ overflow (ไม่มีโหลด/เชื่อมต่อผิด)");
+    // Serial.println("⚠️ พบ overflow (ไม่มีโหลด/เชื่อมต่อผิด)");
   } else {
     acSensorConnected = true;
-    Serial.println("✅ เชื่อมต่อสำเร็จ แรงดัน: " + String(voltage) + " V");
+    // Serial.println("✅ เชื่อมต่อสำเร็จ แรงดัน: " + String(voltage) + " V");
   }
 }
 
@@ -553,13 +526,13 @@ void testESP32Communication() {
   while (millis() - startTime < 1000 && !responseReceived) {
     if (Serial2.available() > 0) {
       String response = Serial2.readStringUntil('\n');
-      Serial.println("ESP32 ตอบกลับ: " + response);
+      // Serial.println("ESP32 ตอบกลับ: " + response);
 
       // ✅ แก้ตรงนี้: ยอมรับได้ทั้ง "ESP32_OK" และ "ESP32_TEST"
       if (response.indexOf("ESP32_OK") >= 0 || response.indexOf("ESP32_TEST") >= 0) {
         communicationOK = true;
         responseReceived = true;
-        Serial.println("✅ การสื่อสารกับ ESP32 ปกติ");
+        // Serial.println("✅ การสื่อสารกับ ESP32 ปกติ");
       }
     }
     delay(10);
@@ -567,7 +540,7 @@ void testESP32Communication() {
 
   if (!responseReceived) {
     communicationOK = false;
-    Serial.println("❌ ไม่ได้รับการตอบกลับจาก ESP32");
+    // Serial.println("❌ ไม่ได้รับการตอบกลับจาก ESP32");
   }
 }
 
@@ -597,19 +570,19 @@ void readCO2Sensor() {
     co2Ppm = co2Sensor.getResponseBuffer(3);
 
     // แสดงค่าที่ถอดรหัสแล้ว
-    Serial.print("🌡️ อุณหภูมิ: ");
-    Serial.print(airTemp);
-    Serial.println(" °C");
+    // Serial.print("🌡️ อุณหภูมิ: ");
+    // Serial.print(airTemp);
+    // Serial.println(" °C");
 
-    Serial.print("💧 ความชื้น: ");
-    Serial.print(airHumidity);
-    Serial.println(" %RH");
+    // Serial.print("💧 ความชื้น: ");
+    // Serial.print(airHumidity);
+    // Serial.println(" %RH");
 
-    Serial.print("🫁 CO2: ");
-    Serial.print(co2Ppm);
-    Serial.println(" ppm");
+    // Serial.print("🫁 CO2: ");
+    // Serial.print(co2Ppm);
+    // Serial.println(" ppm");
 
-    Serial.println("✅ อ่านข้อมูล CO2 Sensor สำเร็จ");
+    // Serial.println("✅ อ่านข้อมูล CO2 Sensor สำเร็จ");
 
   } else {
     // ถ้าอ่านไม่ได้ให้เคลียร์ค่า
@@ -635,7 +608,7 @@ void readLightSensor() {
     Serial.println("✅ อ่านข้อมูล Light Sensor สำเร็จ");
   } else {
     Serial.println("❌ ไม่สามารถอ่านข้อมูล Light Sensor ได้");
-    Serial.print("Error Code: ");
+    // Serial.print("Error Code: ");
     Serial.println(result);
   }
 }
@@ -675,15 +648,15 @@ void readECSensor() {
       
       // แสดงผลการคำนวณ
       Serial.println("=== EC CALIBRATION ===");
-      Serial.print("📊 Raw EC Input (x): ");
+      // Serial.print("📊 Raw EC Input (x): ");
       Serial.println(rawEcValue, 3);
-      Serial.print("🧮 สมการ: y = 15.968 × ");
-      Serial.print(rawEcValue, 3);
-      Serial.print(" + (-53.913)");
-      Serial.print(" = ");
+      // Serial.print("🧮 สมการ: y = 15.968 × ");
+      // Serial.print(rawEcValue, 3);
+      // Serial.print(" + (-53.913)");
+      // Serial.print(" = ");
       Serial.println(ecValue, 2);
-      Serial.print("✅ Final EC Value: ");
-      Serial.print(ecValue, 2);
+      // Serial.print("✅ Final EC Value: ");
+      // Serial.print(ecValue, 2);
       Serial.println(" µS/cm");
       Serial.println("======================");
     }
@@ -731,8 +704,8 @@ void readPHSensor() {
     
     if (waterTempRaw > 10) {  // ปรับค่านี้ตามความเหมาะสม
       waterTemp = waterTempRaw / 10.0;
-      Serial.print("🌡️ อุณหภูมิน้ำ: ");
-      Serial.print(waterTemp);
+      // Serial.print("🌡️ อุณหภูมิน้ำ: ");
+      // Serial.print(waterTemp);
       Serial.println(" °C");
     } else {
       Serial.println("ℹ️ ไม่พบการวัดอุณหภูมิน้ำที่ถูกต้อง (ค่า raw ต่ำเกินไป)");
@@ -749,35 +722,20 @@ void readPHSensor() {
 // ฟังก์ชันอ่านค่าจาก Water Level Sensor (ต่อกับขา A0)
 void readWaterLevel() {
   Serial.println("\n--- อ่านค่าจาก Water Level Sensor (A0) ---");
-  waterDetected = digitalRead(WATER_LEVEL_PIN) == 1;
+  waterDetected = (digitalRead(WATER_LEVEL_PIN) != 0);
   Serial.println("✅ อ่านข้อมูล Water Level Sensor สำเร็จ");
 }
 
 // ฟังก์ชันแสดงค่าจากเซ็นเซอร์ทั้งหมด (แบบกระชับ)
 void printAllValues() {
-  // แสดงเฉพาะข้อมูลสำคัญในบรรทัดเดียว
-  Serial.print("T:");
-  Serial.print(airTemp, 1);
-  Serial.print("C H:");
-  Serial.print(airHumidity, 1);
-  Serial.print("% CO2:");
-  Serial.print(co2Ppm);
-  Serial.print("ppm Light:");
-  Serial.print(luxValue);
-  Serial.print("Lux EC:");
-  Serial.print(ecValue, 1);
-  Serial.print(" PH:");
-  Serial.print(phValue, 1);
-  Serial.print(" WTemp:");
-  Serial.print(waterTemp, 1);
-  Serial.print("C");
-  
+  // แสดงข้อมูลเซ็นเซอร์แบบกระชับ (จำเป็นสำหรับการตรวจสอบ)
+  // Serial.print("T:"); Serial.print(airTemp, 1); Serial.print("C ");
+  // Serial.print("H:"); Serial.print(airHumidity, 1); Serial.print("% ");
+  // Serial.print("CO2:"); Serial.print(co2Ppm); Serial.print(" ");
+  // Serial.print("EC:"); Serial.print(ecValue, 1); Serial.print(" ");
+  // Serial.print("PH:"); Serial.print(phValue, 1); Serial.print(" ");
   if (acSensorConnected) {
-    Serial.print(" AC:");
-    Serial.print(acVoltage, 1);
-    Serial.print("V ");
-    Serial.print(acPower, 1);
-    Serial.print("W");
+    // Serial.print("AC:"); Serial.print(acVoltage, 1); Serial.print("V ");
   }
   Serial.println();
 }
@@ -794,9 +752,9 @@ void receiveCommandFromESP32() {
     Serial.println("Length: " + String(command.length()));
     Serial.println("Raw bytes:");
     for (int i = 0; i < command.length(); i++) {
-      Serial.print("0x");
-      Serial.print(command[i], HEX);
-      Serial.print(" ");
+      // Serial.print("0x");
+      // Serial.print(command[i], HEX);
+      // Serial.print(" ");
     }
     Serial.println();
     
@@ -806,135 +764,108 @@ void receiveCommandFromESP32() {
       return;
     }
     
+    // === MUTUAL RESET HEARTBEAT ===
+    if (command == "HEARTBEAT_ESP32") {
+      lastEsp32Heartbeat = millis();
+      return;
+    }
+    
+    // === MUTUAL RESET COMMAND ===
+    if (command == "RESET_MEGA") {
+      Serial.println("🔄 Received reset command from ESP32");
+      // Hardware reset
+      void(* resetFunc) (void) = 0;
+      resetFunc();
+      return;
+    }
+    
     // === ULTRA-PRECISE TIMING COMMANDS ===
-    // คำสั่งเริ่มจับเวลา Internal Fan: FAN_TIMING:K5,10,5
+    // คำสั่งเริ่มจับเวลา Internal Fan: FAN_TIMING:K5,10,5 (OPTIMIZED)
     if (command.startsWith("FAN_TIMING:K")) {
       int firstComma = command.indexOf(',');
       int secondComma = command.indexOf(',', firstComma + 1);
       
       if (firstComma > 0 && secondComma > 0) {
-        String relayStr = command.substring(12, firstComma); // K5
-        String delayOnStr = command.substring(firstComma + 1, secondComma); // 10
-        String delayOffStr = command.substring(secondComma + 1); // 5
+        int relayNum = command.substring(12, firstComma).substring(1).toInt() - 1; // K5 -> 4
+        unsigned long delayOn = command.substring(firstComma + 1, secondComma).toInt() * 1000;
+        unsigned long delayOff = command.substring(secondComma + 1).toInt() * 1000;
         
-        int relayNum = relayStr.substring(1).toInt() - 1; // K5 -> 4 (index 4 = K5)
-        unsigned long delayOn = delayOnStr.toInt() * 1000; // แปลงวินาทีเป็นมิลลิวินาที
-        unsigned long delayOff = delayOffStr.toInt() * 1000; // แปลงวินาทีเป็นมิลลิวินาที
-        
-        // เริ่มต้น Internal Fan cycle
-        fanCycleStartTime = millis();
-        fanCycleState = false; // เริ่มด้วย OFF period
-        fanDelayOn = delayOn;
-        fanDelayOff = delayOff;
-        fanRelayIndex = relayNum;
-        fanCycleActive = true;
-        
-        Serial.println("🌀 MEGA INTERNAL FAN: Started Ultra-Precise Cycle Timer");
-        Serial.println("   Relay: K" + String(relayNum + 1) + " (Pin " + String(relayPins[relayNum]) + ")");
-        Serial.println("   Delay ON: " + String(delayOn/1000) + "s, Delay OFF: " + String(delayOff/1000) + "s");
-        Serial.println("   Starting with OFF period");
+        // เริ่มต้น Internal Fan cycle (ใช้ struct)
+        fan.startTime = millis();
+        fan.state = false; // เริ่มด้วย OFF period
+        fan.delayOn = delayOn;
+        fan.delayOff = delayOff;
+        fan.relayIndex = relayNum;
+        fan.active = true;
         
         Serial2.println("FAN_TIMING_OK");
       }
       return;
     }
     
-    // คำสั่งเริ่มจับเวลา EC Pump: PUMP_TIMING:EC,5000 หรือ PUMP_TIMING:EC,0 (หยุดทันที)
+    // คำสั่งเริ่มจับเวลา EC Pump (OPTIMIZED)
     if (command.startsWith("PUMP_TIMING:EC,")) {
-      String durationStr = command.substring(15); // ตัด "PUMP_TIMING:EC," ออก
-      ecPumpDuration = durationStr.toInt();
+      unsigned long duration = command.substring(15).toInt();
       
-      // 🔥 FIX: ตรวจสอบว่าคำสั่งเป็นหยุดทันทีหรือไม่
-      if (ecPumpDuration == 0) {
+      if (duration == 0) {
         // หยุดปั๊ม EC ทันที
-        ecPumpRunning = false;
-        ecPumpStartTime = 0;
-        ecPumpDuration = 0;
+        ecPump.running = false;
+        ecPump.startTime = 0;
+        ecPump.duration = 0;
         
         // ปิด relay K7 (EC Pump) ทันที
-        relayStates[6] = false; // K7 OFF
-        if (relayActiveHigh[6]) {
-          digitalWrite(relayPins[6], LOW);
-        } else {
-          digitalWrite(relayPins[6], HIGH);
-        }
-        
-        Serial.println("🛑 MEGA EC PUMP: STOPPED IMMEDIATELY");
-        Serial.println("   Reason: Duration = 0 (EC too high)");
-        Serial.println("✅ K7 (EC Pump) turned OFF immediately");
+        relayStates[ecPump.relayIndex] = false;
+        digitalWrite(relayPins[ecPump.relayIndex], 
+          relayActiveHigh[ecPump.relayIndex] ? LOW : HIGH);
         
         Serial2.println("EC_PUMP_STOPPED:0,0,100.0,0");
         return;
       }
       
       // เริ่มจับเวลาปกติ
-      ecPumpStartTime = millis();
-      ecPumpRunning = true;
+      ecPump.startTime = millis();
+      ecPump.duration = duration;
+      ecPump.running = true;
       
       // เปิด relay K7 (EC Pump) ทันที
-      relayStates[6] = true; // K7 ON
-      if (relayActiveHigh[6]) {
-        digitalWrite(relayPins[6], HIGH);
-      } else {
-        digitalWrite(relayPins[6], LOW);
-      }
-      
-      Serial.println("🧪 MEGA EC PUMP: Started Ultra-Precise Timer");
-      Serial.println("   Duration: " + String(ecPumpDuration) + " ms");
-      Serial.println("   Start Time: " + String(ecPumpStartTime) + " ms");
-      Serial.println("✅ K7 (EC Pump) turned ON immediately");
+      relayStates[ecPump.relayIndex] = true;
+      digitalWrite(relayPins[ecPump.relayIndex], 
+        relayActiveHigh[ecPump.relayIndex] ? HIGH : LOW);
       
       Serial2.println("EC_PUMP_TIMING_OK");
       return;
     }
     
-    // คำสั่งเริ่มจับเวลา PH Pump: PUMP_TIMING:PH_ACID,3000 หรือ PUMP_TIMING:PH_BASE,3000 หรือ PUMP_TIMING:PH_ACID,0 (หยุดทันที)
+    // คำสั่งเริ่มจับเวลา PH Pump (OPTIMIZED)
     if (command.startsWith("PUMP_TIMING:PH_")) {
       int commaIndex = command.indexOf(',');
       if (commaIndex > 0) {
-        String pumpType = command.substring(15, commaIndex); // ACID หรือ BASE
-        String durationStr = command.substring(commaIndex + 1);
-        phPumpDuration = durationStr.toInt();
+        unsigned long duration = command.substring(commaIndex + 1).toInt();
         
-        // 🔥 FIX: ตรวจสอบว่าคำสั่งเป็นหยุดทันทีหรือไม่
-        if (phPumpDuration == 0) {
+        if (duration == 0) {
           // หยุดปั๊ม PH ทันที
-          phPumpRunning = false;
-          phPumpStartTime = 0;
-          phPumpDuration = 0;
+          phPump.running = false;
+          phPump.startTime = 0;
+          phPump.duration = 0;
           
           // ปิด relay K6 (PH Pump) ทันที
-          relayStates[5] = false; // K6 OFF
-          if (relayActiveHigh[5]) {
-            digitalWrite(relayPins[5], LOW);
-          } else {
-            digitalWrite(relayPins[5], HIGH);
-          }
-          
-          Serial.println("🛑 MEGA PH " + pumpType + " PUMP: STOPPED IMMEDIATELY");
-          Serial.println("   Reason: Duration = 0 (PH perfect)");
-          Serial.println("✅ K6 (PH Pump) turned OFF immediately");
+          relayStates[phPump.relayIndex] = false;
+          digitalWrite(relayPins[phPump.relayIndex], 
+            relayActiveHigh[phPump.relayIndex] ? LOW : HIGH);
           
           Serial2.println("PH_PUMP_STOPPED:0,0,100.0,0");
           return;
         }
         
         // เริ่มจับเวลาปกติ
-        phPumpStartTime = millis();
-        phPumpRunning = true;
+        phPump.startTime = millis();
+        phPump.duration = duration;
+        phPump.running = true;
         
         // เปิด relay K6 (PH Pump) ทันที
-        relayStates[5] = true; // K6 ON
-        if (relayActiveHigh[5]) {
-          digitalWrite(relayPins[5], HIGH);
-        } else {
-          digitalWrite(relayPins[5], LOW);
-        }
-        
-        Serial.println("🧪 MEGA PH " + pumpType + " PUMP: Started Ultra-Precise Timer");
-        Serial.println("   Duration: " + String(phPumpDuration) + " ms");
-        Serial.println("   Start Time: " + String(phPumpStartTime) + " ms");
-        Serial.println("✅ K6 (PH Pump) turned ON immediately");
+        relayStates[phPump.relayIndex] = true;
+        digitalWrite(relayPins[phPump.relayIndex], 
+          relayActiveHigh[phPump.relayIndex] ? HIGH : LOW);
         
         Serial2.println("PH_PUMP_TIMING_OK");
       }
@@ -947,42 +878,27 @@ void receiveCommandFromESP32() {
       String relayPattern = command.substring(6); // ตัด "RELAY:" ออก
       Serial.println("📌 Relay pattern received: " + relayPattern);
       
-      // ✅ อนุญาตให้ควบคุม relay อื่นๆ แต่ป้องกันเฉพาะ K6, K7
-      if (ecPumpRunning || phPumpRunning) {
-        Serial.println("🔒 Ultra-Precise pumps active - Protecting K6/K7 only (EC:" + String(ecPumpRunning) + ", PH:" + String(phPumpRunning) + ")");
-      }
-      
       if (relayPattern.length() == 8) {
         // ✅ ป้องกันเฉพาะ K6, K7 ขณะ Ultra-Precise Timing ทำงาน
         String protectedPattern = relayPattern;
         bool patternModified = false;
         
         // ถ้า EC Pump กำลังทำงาน ให้คงสถานะ K7 (ตำแหน่งที่ 6)
-        if (ecPumpRunning && relayPattern.charAt(6) == '0') {
+        if (ecPump.running && relayPattern.charAt(6) == '0') {
           protectedPattern.setCharAt(6, '1'); // บังคับให้ K7 เปิดต่อ
-          Serial.println("🔒 Protected K7 (EC Pump) - kept ON during Ultra-Precise timing");
           patternModified = true;
         }
         
         // ถ้า PH Pump กำลังทำงาน ให้คงสถานะ K6 (ตำแหน่งที่ 5)
-        if (phPumpRunning && relayPattern.charAt(5) == '0') {
+        if (phPump.running && relayPattern.charAt(5) == '0') {
           protectedPattern.setCharAt(5, '1'); // บังคับให้ K6 เปิดต่อ
-          Serial.println("🔒 Protected K6 (PH Pump) - kept ON during Ultra-Precise timing");
           patternModified = true;
         }
         
         applyRelayCommand(protectedPattern);
         Serial2.println("RELAY_OK");
-        Serial.println("✅ Relay command applied: " + protectedPattern);
-        
-        if (patternModified) {
-          Serial.println("⚡ Pattern modified to protect Ultra-Precise pumps (K6/K7 only)");
-        } else {
-          Serial.println("✅ All relay states applied as requested");
-        }
       } else {
         Serial2.println("RELAY_ERROR:INVALID_LENGTH");
-        Serial.println("❌ Invalid relay command length: " + String(relayPattern.length()));
       }
       return;
     }
@@ -1081,27 +997,14 @@ void sendDataToESP32() {
   serializeJson(jsonDoc, Serial2);
   Serial2.println();  // ปิดท้ายบรรทัดให้ ESP32 อ่านง่าย
   
-  // แสดงข้อมูลที่ส่งไป ESP32 ครบถ้วน
-  Serial.println("📤 === Data sent to ESP32 ===");
-  Serial.print("CO2="); Serial.print(co2Ppm);
-  Serial.print(" T="); Serial.print(airTemp, 1); Serial.print("C");
-  Serial.print(" H="); Serial.print(airHumidity, 1); Serial.print("%");
-  Serial.print(" Light="); Serial.print(luxValue);
-  Serial.print(" EC="); Serial.print(ecValue, 1);
-  Serial.print(" PH="); Serial.print(phValue, 1);
-  Serial.print(" WTemp="); Serial.print(waterTemp, 1); Serial.print("C");
-  Serial.print(" WLevel="); Serial.print(waterDetected ? "YES" : "NO");
-  
+  // Data sent to ESP32 (minimal debug)
+  // Serial.print("📤 ESP32: CO2="); Serial.print(co2Ppm);
+  // Serial.print(" EC="); Serial.print(ecValue, 1);
+  // Serial.print(" PH="); Serial.print(phValue, 1);
   if (acSensorConnected) {
-    Serial.print(" ACV="); Serial.print(acVoltage, 1);
-    Serial.print("V ACP="); Serial.print(acPower, 1); Serial.print("W");
+    // Serial.print(" AC="); Serial.print(acVoltage, 1); Serial.print("V");
   }
-  
-  Serial.print(" Flow1="); Serial.print(flowRate1, 1);
-  Serial.print(" Flow2="); Serial.print(flowRate2, 1);
-  Serial.print(" Flow3="); Serial.print(flowRate3, 1); Serial.print("L/min");
   Serial.println();
-  Serial.println("===============================");
 }
 
 // ===== RELAY CONTROL FUNCTIONS =====
@@ -1122,18 +1025,18 @@ void initRelays() {
     if (relayActiveHigh[i]) {
       // K1 (Light): Active High - HIGH = OFF, LOW = ON
       digitalWrite(relayPins[i], LOW);
-      Serial.print("Relay K"); 
-      Serial.print(i + 1);
-      Serial.print(" (Pin ");
-      Serial.print(relayPins[i]);
+      // Serial.print("Relay K"); 
+      // Serial.print(i + 1);
+      // Serial.print(" (Pin ");
+      // Serial.print(relayPins[i]);
       Serial.println(") = OFF (Active High)");
     } else {
       // K2-K8: Active Low - HIGH = OFF, LOW = ON
       digitalWrite(relayPins[i], HIGH);
-      Serial.print("Relay K"); 
-      Serial.print(i + 1);
-      Serial.print(" (Pin ");
-      Serial.print(relayPins[i]);
+      // Serial.print("Relay K"); 
+      // Serial.print(i + 1);
+      // Serial.print(" (Pin ");
+      // Serial.print(relayPins[i]);
       Serial.println(") = OFF (Active Low)");
     }
     
@@ -1170,18 +1073,18 @@ void applyRelayCommand(String command) {
         if (relayActiveHigh[i]) {
           // K1 (Light): Active High - HIGH = ON
           digitalWrite(relayPins[i], HIGH);
-          Serial.print("✅ Relay K");
-          Serial.print(i + 1);
-          Serial.print(" (Pin ");
-          Serial.print(relayPins[i]);
+          // Serial.print("✅ Relay K");
+          // Serial.print(i + 1);
+          // Serial.print(" (Pin ");
+          // Serial.print(relayPins[i]);
           Serial.println(") = ON (Active High)");
         } else {
           // K2-K8: Active Low - LOW = ON
           digitalWrite(relayPins[i], LOW);
-          Serial.print("✅ Relay K");
-          Serial.print(i + 1);
-          Serial.print(" (Pin ");
-          Serial.print(relayPins[i]);
+          // Serial.print("✅ Relay K");
+          // Serial.print(i + 1);
+          // Serial.print(" (Pin ");
+          // Serial.print(relayPins[i]);
           Serial.println(") = ON (Active Low)");
         }
       } else {
@@ -1189,18 +1092,18 @@ void applyRelayCommand(String command) {
         if (relayActiveHigh[i]) {
           // K1 (Light): Active High - LOW = OFF
           digitalWrite(relayPins[i], LOW);
-          Serial.print("❌ Relay K");
-          Serial.print(i + 1);
-          Serial.print(" (Pin ");
-          Serial.print(relayPins[i]);
+          // Serial.print("❌ Relay K");
+          // Serial.print(i + 1);
+          // Serial.print(" (Pin ");
+          // Serial.print(relayPins[i]);
           Serial.println(") = OFF (Active High)");
         } else {
           // K2-K8: Active Low - HIGH = OFF
           digitalWrite(relayPins[i], HIGH);
-          Serial.print("❌ Relay K");
-          Serial.print(i + 1);
-          Serial.print(" (Pin ");
-          Serial.print(relayPins[i]);
+          // Serial.print("❌ Relay K");
+          // Serial.print(i + 1);
+          // Serial.print(" (Pin ");
+          // Serial.print(relayPins[i]);
           Serial.println(") = OFF (Active Low)");
         }
       }
@@ -1219,14 +1122,14 @@ void printRelayStatus() {
   Serial.println("\n=== Relay Status ===");
   Serial.println("K1:Active High | K2-K8:Active Low");
   for (int i = 0; i < relayPinCount; i++) {
-    Serial.print("K");
-    Serial.print(i + 1);
-    Serial.print(" (Pin ");
-    Serial.print(relayPins[i]);
-    Serial.print(") = ");
-    Serial.print(relayStates[i] ? "ON" : "OFF");
-    Serial.print(" (");
-    Serial.print(relayActiveHigh[i] ? "Active High" : "Active Low");
+    // Serial.print("K");
+    // Serial.print(i + 1);
+    // Serial.print(" (Pin ");
+    // Serial.print(relayPins[i]);
+    // Serial.print(") = ");
+    // Serial.print(relayStates[i] ? "ON" : "OFF");
+    // Serial.print(" (");
+    // Serial.print(relayActiveHigh[i] ? "Active High" : "Active Low");
     Serial.println(")");
   }
   Serial.println("Current pattern: " + lastRelayCommand);
@@ -1254,4 +1157,39 @@ float calibrateEC(float rawValue) {
   }
   
   return calibratedValue;
+}
+
+// ===== MUTUAL RESET FUNCTIONS =====
+
+/**
+ * ฟังก์ชันส่ง Heartbeat ไปยัง ESP32
+ */
+void sendHeartbeat() {
+    if (millis() - lastHeartbeatSent >= HEARTBEAT_INTERVAL) {
+        Serial2.println("HEARTBEAT_MEGA");
+        lastHeartbeatSent = millis();
+    }
+}
+
+/**
+ * ฟังก์ชันตรวจสอบ Heartbeat จาก ESP32
+ */
+void checkEsp32Heartbeat() {
+    if (millis() - lastEsp32Heartbeat >= HEARTBEAT_TIMEOUT) {
+        Serial.println("⚠️ ESP32 timeout - Resetting...");
+        resetEsp32();
+        lastEsp32Heartbeat = millis(); // รีเซ็ต timer
+    }
+}
+
+/**
+ * ฟังก์ชันรีเซ็ต ESP32
+ */
+void resetEsp32() {
+    // Hardware Reset: ส่งสัญญาณ LOW ไปที่ ESP32 GPIO5
+    digitalWrite(ESP32_RESET_PIN, LOW);
+    delay(100);
+    digitalWrite(ESP32_RESET_PIN, HIGH);
+    
+    Serial.println("🔄 ESP32 reset command sent");
 }
